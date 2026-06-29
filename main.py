@@ -1,0 +1,234 @@
+"""
+RAG API — Ask questions about any document
+==========================================
+Built with FastAPI + sentence-transformers + FAISS + FLAN-T5
+
+Endpoints:
+  POST /upload    — upload a text or PDF document
+  POST /ask       — ask a question, get an answer + source chunks
+  DELETE /clear   — remove all documents from the store
+  GET  /health    — status + how many chunks are indexed
+"""
+
+import time
+import PyPDF2
+import io
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, UploadFile, File
+from pydantic import BaseModel, Field
+
+from rag_engine import chunk_text, VectorStore, generate_answer
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    print("RAG API ready. POST /upload to add documents.")
+    yield  # app runs here
+
+app = FastAPI(
+    title="RAG API",
+    description="Upload any document, then ask questions about it.",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+# ── Global vector store (lives in memory for the lifetime of the server) ──
+#
+# NEW CONCEPT: state in a FastAPI app
+# Unlike the ML models (which are read-only), the vector store is mutable.
+# It grows every time you upload a document.
+# We keep it as a global so all requests share the same store.
+# In production you'd persist this to disk (FAISS has .write_index()).
+
+store = VectorStore(dim=384)
+
+
+# ── Startup ───────────────────────────────────────────────────────────────
+
+# ── Health ────────────────────────────────────────────────────────────────
+
+class HealthResponse(BaseModel):
+    status: str
+    chunks_indexed: int
+    embedding_model: str
+    generation_model: str
+
+
+@app.get("/health", response_model=HealthResponse, tags=["Meta"])
+def health():
+    return {
+        "status": "ok",
+        "chunks_indexed": store.size,
+        "embedding_model": "all-MiniLM-L6-v2",
+        "generation_model": "google/flan-t5-base",
+    }
+
+
+# ── Upload ────────────────────────────────────────────────────────────────
+#
+# NEW CONCEPT: UploadFile
+# FastAPI handles multipart file uploads with UploadFile.
+# The file is available as bytes via: await file.read()
+# We support .txt and .pdf formats.
+
+class UploadResponse(BaseModel):
+    filename: str
+    characters: int
+    chunks_created: int
+    total_chunks_indexed: int
+    latency_ms: float
+
+
+@app.post("/upload", response_model=UploadResponse, tags=["Documents"])
+async def upload(file: UploadFile = File(...)):
+    """
+    Upload a .txt or .pdf document.
+
+    The document is chunked into ~200-word pieces,
+    each chunk is embedded and stored in FAISS.
+    """
+    t0 = time.perf_counter()
+
+    # Read the file bytes
+    content = await file.read()
+
+    # Extract text based on file type
+    filename = file.filename or "unknown"
+
+    if filename.endswith(".pdf"):
+        # PDF → extract text from all pages
+        try:
+            reader = PyPDF2.PdfReader(io.BytesIO(content))
+            text = "\n".join(
+                page.extract_text() or ""
+                for page in reader.pages
+            )
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Failed to parse PDF: {e}")
+
+    elif filename.endswith(".txt"):
+        text = content.decode("utf-8", errors="replace")
+
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Only .txt and .pdf files are supported."
+        )
+
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="Document appears to be empty.")
+
+    # Chunk → embed → store
+    chunks = chunk_text(text, chunk_size=100, overlap=20)
+    store.add(chunks)
+
+    latency = (time.perf_counter() - t0) * 1000
+
+    return UploadResponse(
+        filename=filename,
+        characters=len(text),
+        chunks_created=len(chunks),
+        total_chunks_indexed=store.size,
+        latency_ms=round(latency, 2),
+    )
+
+
+# ── Ask ───────────────────────────────────────────────────────────────────
+#
+# This is the core RAG endpoint.
+# Steps:
+#   1. Embed the user's question
+#   2. Find top_k most similar chunks (FAISS similarity search)
+#   3. Pass chunks + question to FLAN-T5
+#   4. Return answer + source chunks (so user can verify)
+#
+# Returning source chunks is important for trust.
+# The user can see exactly WHICH part of the document the answer came from.
+
+class AskRequest(BaseModel):
+    question: str = Field(..., min_length=3, max_length=500)
+    top_k: int = Field(
+        default=3,
+        ge=1,
+        le=10,
+        description="Number of document chunks to retrieve",
+    )
+
+
+class SourceChunk(BaseModel):
+    chunk: str
+    score: float     # cosine similarity score (0-1, higher = more relevant)
+
+
+class AskResponse(BaseModel):
+    question: str
+    answer: str
+    sources: list[SourceChunk]
+    retrieval_ms: float
+    generation_ms: float
+
+
+@app.post("/ask", response_model=AskResponse, tags=["Query"])
+def ask(req: AskRequest):
+    """
+    Ask a question about the uploaded documents.
+
+    Returns:
+    - answer: generated by FLAN-T5 using only retrieved chunks
+    - sources: the exact chunks used (for transparency)
+    - retrieval_ms / generation_ms: timing breakdown
+    """
+    if store.size == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="No documents uploaded yet. POST /upload first."
+        )
+
+    # Step 1: Retrieve relevant chunks
+    t0 = time.perf_counter()
+    results = store.search(req.question, top_k=req.top_k)
+    retrieval_ms = (time.perf_counter() - t0) * 1000
+
+    if not results:
+        raise HTTPException(status_code=500, detail="Retrieval returned no results.")
+
+    # Step 2: Generate answer from retrieved chunks
+    context_chunks = [r["chunk"] for r in results]
+    t1 = time.perf_counter()
+    answer = generate_answer(req.question, context_chunks)
+    generation_ms = (time.perf_counter() - t1) * 1000
+
+    return AskResponse(
+        question=req.question,
+        answer=answer,
+        sources=[SourceChunk(**r) for r in results],
+        retrieval_ms=round(retrieval_ms, 2),
+        generation_ms=round(generation_ms, 2),
+    )
+
+
+# ── Clear ─────────────────────────────────────────────────────────────────
+
+@app.delete("/clear", tags=["Documents"])
+def clear():
+    """Remove all documents from the vector store."""
+    count = store.size
+    store.clear()
+    return {"message": f"Cleared {count} chunks from the store."}
+
+
+# ── Root ──────────────────────────────────────────────────────────────────
+
+@app.get("/", tags=["Meta"])
+def root():
+    return {
+        "message": "RAG API — Upload documents, then ask questions",
+        "docs": "/docs",
+        "endpoints": {
+            "upload": "POST /upload  (multipart .txt or .pdf)",
+            "ask":    "POST /ask     {question, top_k}",
+            "clear":  "DELETE /clear",
+            "health": "GET /health",
+        },
+    }

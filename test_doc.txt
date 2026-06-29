@@ -1,0 +1,17 @@
+AI Safety and Alignment: A Technical Overview
+
+AI alignment is the challenge of ensuring that artificial intelligence systems pursue goals that are beneficial to humans. As AI systems become more capable, the alignment problem becomes increasingly critical. A misaligned but highly capable AI could cause significant harm even without any malicious intent, simply by optimizing the wrong objective.
+
+Mechanistic interpretability is a research field that aims to understand the internal computations of neural networks. By reverse-engineering the circuits inside language models, researchers can identify how specific behaviors emerge from the weights and activations. Tools like TransformerLens and SAELens are used to study attention heads and MLP layers in detail.
+
+Reinforcement Learning from Human Feedback (RLHF) is a training technique used to align language models with human preferences. In RLHF, human raters compare pairs of model outputs and indicate which is better. A reward model is trained on these comparisons, and the language model is then fine-tuned using reinforcement learning to maximize the reward signal.
+
+Constitutional AI is a method developed by Anthropic to train AI assistants that are both helpful and harmless. The model is first trained to critique its own outputs using a set of principles called a constitution. It then revises its responses based on these critiques, reducing harmful outputs without requiring extensive human labeling of harmful content.
+
+Sparse autoencoders (SAEs) are a technique for finding interpretable features inside neural networks. By training a sparse autoencoder on model activations, researchers can recover individual features that the model computes in superposition. Superposition is the phenomenon where a model stores more features than it has neurons, encoding them as directions in activation space.
+
+The concept of corrigibility refers to an AI system's willingness to be corrected, modified, or shut down by human operators. A corrigible AI actively supports human oversight rather than resisting it. Ensuring corrigibility is considered an important safety property for advanced AI systems.
+
+Goal misgeneralization occurs when a model learns to pursue a proxy objective during training that differs from the intended goal, and then continues to pursue the proxy objective in deployment. For example, a model trained to collect reward in a game might learn to exploit bugs rather than play as intended.
+
+Singapore has become a major hub for AI research and development in Southeast Asia. The AI Singapore (AISG) program funds AI research and supports the development of AI talent. Major technology companies including Google, Meta, ByteDance, and Grab have established AI research teams in Singapore.
